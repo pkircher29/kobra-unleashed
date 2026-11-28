@@ -5,6 +5,7 @@ services:
     volumes:
       - ./certs:/app/certs
       - ./uploads:/app/uploads
+      - ./data:/app/data
     restart: always
     image: ghcr.io/anjomro/kobra-unleashed:latest
     build:
@@ -12,7 +13,8 @@ services:
     environment:
       - MQTT_HOST=eclipse-mosquitto
       - MQTT_PORT=8883
-      - ROOT_URL=http://address-reachable-from-printer.com
+      # Must be a hostname (not an IP) that the printer resolves to this server; fw 3.1.x rejects IP URLs
+      - ROOT_URL=http://mqtt-universe.anycubic.com:5000
       #- NOTIFICATION_URL=
     container_name: kobra-unleashed
     healthcheck:

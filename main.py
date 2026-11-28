@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, Union, List
 import json
+import re
 
 import eventlet
 
@@ -23,7 +24,11 @@ eventlet.monkey_patch(all=False, socket=True)
 
 app = Flask(__name__)
 
-ROOT_URL = os.getenv("ROOT_URL", "http://192.168.1.249:5000")
+# Printers download jobs from ROOT_URL. Firmware 3.1.x rejects URLs with a bare IP ("url is invalid"),
+# so the default uses the cloud hostname the printers are already redirected to (DNS/hosts -> this server).
+ROOT_URL = os.getenv("ROOT_URL", "http://mqtt-universe.anycubic.com:5000")
+DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
+PRINTERS_FILE = DATA_DIR / "printers.json"
 # Random secret key
 app.config['SECRET'] = ''.join(random.choice(string.ascii_letters) for i in range(32))
 app.config['UPLOAD_FOLDER'] = 'uploads'
@@ -109,6 +114,8 @@ class Printer:
         else:
             print(f"Printer {self.name} ({self.id}) initialized")
         self.state = ""
+        self.model_id = "20021"  # learned from the printer's own topics (e.g. 20023 = Kobra 2 Max)
+        self.fwver = 0  # learned from the ota report; 0 = unknown
         self.nozzle_temp = -1
         self.target_nozzle_temp = -1
         self.hotbed_temp = -1
@@ -116,17 +123,22 @@ class Printer:
         self.print_job = None
         self.files = [[], []]
 
-    def get_command_topic(self, cmd_type: str, action: str) -> str:
-        topic = f"anycubic/anycubicCloud/v1/server/printer/20021/{self.id}/{cmd_type}/{action}"
-        return topic
+    def get_command_topics(self, cmd_type: str, action: str) -> List[str]:
+        base = f"anycubic/anycubicCloud/v1/server/printer/{self.model_id}/{self.id}/{cmd_type}"
+        if self.fwver >= 310:  # fw 3.1.0+: action only in the payload
+            return [base]
+        if self.fwver > 0:
+            return [f"{base}/{action}"]
+        # Unknown firmware: send both forms. Each firmware logs the other topic as unknown and ignores it.
+        return [base, f"{base}/{action}"]
 
     def send_command(self, cmd_type: str, action: str, payload: dict):
         payload["msgid"] = str(uuid.uuid4())
         payload["timestamp"] = int(datetime.datetime.now().timestamp() * 1000)
         payload["type"] = cmd_type
         payload["action"] = action
-        client.publish(self.get_command_topic(cmd_type, action),
-                       json.dumps(payload).replace('/', r'\/').encode("utf-8"))
+        for topic in self.get_command_topics(cmd_type, action):
+            client.publish(topic, json.dumps(payload).replace('/', r'\/').encode("utf-8"))
 
     def get_files(self, local: bool = True):
         action = "listLocal" if local else "listUdisk"
@@ -268,6 +280,9 @@ def print_message(printer: Printer, payload):
     print(f"Printer {printer.id} printreport: {payload}")
     action = payload["action"]
     printer.state = payload["state"]
+    if printer.print_job is None:
+        data = payload.get("data") or {}
+        printer.print_job = PrintJob(str(data.get("taskid", "")), data.get("filename", ""), "")
     if (action == "start" or action == "stop") and printer.state not in ["failed", "downloading", "checking"]:
         printer.print_job = PrintJob(
             payload["data"]["taskid"],
@@ -295,6 +310,33 @@ def print_message(printer: Printer, payload):
     print(f"Printjob: ------ {printer.print_job.__dict__}")
 
 
+def ota_message(printer: Printer, payload):
+    version = str((payload.get("data") or {}).get("firmware_version", "")).replace('.', '')
+    if version.isdigit() and int(version) != printer.fwver:
+        printer.fwver = int(version)
+        print(f"Printer {printer.get_nickname()} firmware: {printer.fwver}")
+        save_printers()
+
+
+def save_printers():
+    # Idle printers stay silent, so remember them across restarts (otherwise the UI waits forever).
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    known = {p.id: {"model_id": p.model_id, "fwver": p.fwver} for p in printer_list.values()}
+    PRINTERS_FILE.write_text(json.dumps(known, indent=2))
+
+
+def load_printers():
+    if not PRINTERS_FILE.exists():
+        return
+    for printer_id, info in json.loads(PRINTERS_FILE.read_text()).items():
+        printer = Printer(printer_id)
+        printer.model_id = info.get("model_id", printer.model_id)
+        printer.fwver = info.get("fwver", 0)
+        printer.state = "free"  # last known; a lastWill "offline" from the broker corrects it
+        printer_list[printer_id] = printer
+    print(f"Restored {len(printer_list)} printer(s) from {PRINTERS_FILE}")
+
+
 def parse_message(mqtt_client, userdata, message):
     topic = message.topic
     payload = message.payload.decode()
@@ -305,6 +347,7 @@ def parse_message(mqtt_client, userdata, message):
         return
     # Example topic: anycubic/anycubicCloud/v1/printer/public/20021/9347a110c5423fe412ce45533bfc10e6/tempature/report
     # Get printer id from topic
+    model_id = topic.split("/")[5]
     printer_id = topic.split("/")[6]
     # Example message:
     '''
@@ -335,6 +378,9 @@ def parse_message(mqtt_client, userdata, message):
         this_printer.state = "free"
         printer_list[printer_id] = this_printer
         printer_updated = True
+    if model_id.isdigit() and this_printer.model_id != model_id:
+        this_printer.model_id = model_id
+        save_printers()
     # Parse message
     if action == "report":
         printer_updated = True
@@ -348,6 +394,8 @@ def parse_message(mqtt_client, userdata, message):
             print_message(this_printer, payload)
         elif type == "lastWill":
             lastwill_message(this_printer, payload)
+        elif type == "ota":
+            ota_message(this_printer, payload)
         else:
             print(f"Unknown message type: {type}/{action}")
     else:
@@ -463,13 +511,46 @@ def upload_file():
     if printer is None:
         return 'Printer not found', 400
     if file:
-        filename = secure_filename(file.filename)
-        upload_file_name = str(uuid.uuid4()) + filename
-        file_path = Path(app.config['UPLOAD_FOLDER']) / upload_file_name
-        file.save(file_path)
-        url_file = ROOT_URL + "/uploads/" + upload_file_name
-        printer.print_remote_file(file_path, url_file, filename)
+        start_remote_print(printer, file)
         return f'File uploaded successfully for printer {printer_id}', 200
+
+
+def start_remote_print(printer: Printer, file):
+    filename = secure_filename(file.filename)
+    # Firmware truncates the download URL at ~128 chars, so store under a short name;
+    # the printer still shows `filename`.
+    upload_file_name = uuid.uuid4().hex[:12] + ".gcode"
+    file_path = Path(app.config['UPLOAD_FOLDER']) / upload_file_name
+    file.save(file_path)
+    printer.print_remote_file(file_path, ROOT_URL + "/uploads/" + upload_file_name, filename)
+    return filename
+
+
+# OctoPrint-compatible endpoints so slicers (OrcaSlicer, PrusaSlicer) can "Upload and Print".
+# One printer: host = <server>:5000. Several: host = <server>:5000/printer/<printer_id>
+@app.route('/api/version')
+@app.route('/printer/<printer_id>/api/version')
+def octoprint_version(printer_id: str = None):
+    return {"api": "0.1", "server": "1.9.0", "text": "OctoPrint 1.9.0 (Kobra Unleashed)"}
+
+
+@app.route('/api/files/local', methods=['POST'])
+@app.route('/printer/<printer_id>/api/files/local', methods=['POST'])
+def octoprint_upload(printer_id: str = None):
+    if printer_id is None:
+        if len(printer_list) != 1:
+            return {"error": "Several printers known: use host <server>:5000/printer/<printer_id>"}, 409
+        printer_id = next(iter(printer_list))
+    printer = printer_list.get(printer_id)
+    if printer is None:
+        return {"error": f"Unknown printer {printer_id}"}, 404
+    file = request.files.get('file')
+    if file is None or file.filename == '' or Path(file.filename).suffix.lower() != ".gcode":
+        return {"error": "Send a .gcode file"}, 400
+    if request.form.get('print', 'false').lower() != 'true':
+        return {"error": "Only upload-and-print is supported (Start printing after upload)"}, 409
+    filename = start_remote_print(printer, file)
+    return {"done": True, "files": {"local": {"name": filename, "origin": "local"}}}, 201
 
 
 @app.route('/uploads/<filename>')
@@ -505,6 +586,10 @@ def initialize_socketio_server():
     print("Starting Flask SocketIO")
     socketio.run(app, host='0.0.0.0', port=5000, use_reloader=False, debug=True)
 
+
+load_printers()
+if re.match(r"^https?://\d+\.\d+\.\d+\.\d+", ROOT_URL):
+    print(f"WARNING: ROOT_URL {ROOT_URL} uses an IP; Kobra 2 firmware 3.1.x rejects print URLs without a hostname")
 
 if __name__ == '__main__':
     initialize_mqtt()
