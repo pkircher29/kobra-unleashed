@@ -4,7 +4,8 @@ WORKDIR /js
 COPY kobra-client /js
 RUN pwd && npm install && npm run build
 
-FROM python:alpine
+# Pinned: the locked greenlet/eventlet versions do not build on newer Python
+FROM python:3.12-alpine
 
 # Set work directory
 WORKDIR /app
